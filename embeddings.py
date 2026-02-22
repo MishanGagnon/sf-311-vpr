@@ -168,7 +168,7 @@ def get_embedding(
 
 def get_embeddings_from_bytes_batched(
     images: list[bytes],
-    batch_size: int = 16,
+    batch_size: int = 24,
     log_timings: bool = True,
 ) -> np.ndarray:
     """Compute embeddings in-memory from raw image bytes.

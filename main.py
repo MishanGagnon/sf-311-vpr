@@ -49,7 +49,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Exclusive end datetime (ISO8601)",
     )
     ingest.add_argument("--page-limit", type=int, default=500, help="Rows requested per SF311 API page")
-    ingest.add_argument("--embed-batch-size", type=int, default=16, help="Embedding inference batch size")
+    ingest.add_argument("--embed-batch-size", type=int, default=24, help="Embedding inference batch size")
     ingest.add_argument("--order", choices=("newest", "oldest"), default="newest")
     ingest.add_argument("--max-cases", type=int, default=None, help="Optional cap on fetched cases for this run")
     ingest.add_argument(
