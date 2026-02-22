@@ -1,0 +1,16 @@
+#ignore test images
+test-images/
+#general gitignore
+.env
+.venv
+.DS_Store
+.idea
+.pytest_cache
+.ruff_cache
+.vscode
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+__pycache__/
+*.py[cod]
