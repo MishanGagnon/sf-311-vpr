@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 
 from pipeline import run_embedding_ingest
+from storage_sqlite import SQLiteEmbeddingStore
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -64,6 +65,40 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"),
     )
 
+    neighbors = subparsers.add_parser(
+        "neighbors",
+        help="Find nearest embedding neighbors for a stored service_request_id (sqlite-vec required)",
+    )
+    neighbors.add_argument(
+        "--db-path",
+        type=Path,
+        default=Path(__file__).parent / "data" / "sf311_embeddings.sqlite3",
+        help="Path to SQLite database file",
+    )
+    neighbors.add_argument(
+        "--service-request-id",
+        required=True,
+        help="Service request id whose embedding will be used as the query vector",
+    )
+    neighbors.add_argument(
+        "--limit",
+        type=int,
+        default=10,
+        help="Number of nearest neighbors to return",
+    )
+    neighbors.add_argument(
+        "--metric",
+        choices=("l2", "l1", "cosine"),
+        default="l2",
+        help="Distance metric implemented by sqlite-vec",
+    )
+    neighbors.add_argument(
+        "--log-level",
+        type=str,
+        default="INFO",
+        choices=("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"),
+    )
+
     return parser
 
 
@@ -106,6 +141,39 @@ def main() -> None:
             summary.failed_terminal,
             summary.elapsed_s,
         )
+    elif args.command == "neighbors":
+        with SQLiteEmbeddingStore(args.db_path) as store:
+            store.initialize_schema()
+            try:
+                matches = store.query_neighbors_for_request_id(
+                    args.service_request_id,
+                    limit=args.limit,
+                    metric=args.metric,
+                )
+            except (ValueError, RuntimeError) as exc:
+                parser.error(str(exc))
+                return
+
+        logger = logging.getLogger(__name__)
+        logger.info(
+            "Nearest neighbors for service_request_id=%s metric=%s limit=%s",
+            args.service_request_id,
+            args.metric,
+            args.limit,
+        )
+        if not matches:
+            logger.info("No neighbors found.")
+            return
+        for idx, match in enumerate(matches, start=1):
+            logger.info(
+                "%s. request_id=%s distance=%.6f requested_datetime=%s service=%s subtype=%s",
+                idx,
+                match.service_request_id,
+                match.distance,
+                match.requested_datetime,
+                match.service_name,
+                match.service_subtype,
+            )
 
 
 if __name__ == "__main__":

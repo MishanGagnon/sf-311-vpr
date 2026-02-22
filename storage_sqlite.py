@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -13,6 +14,7 @@ import numpy as np
 from fetch_sf311 import SF311Case
 
 CASE_EMBEDDINGS_TABLE = "case_embeddings"
+logger = logging.getLogger(__name__)
 DESIRED_COLUMNS = [
     "service_request_id",
     "requested_datetime",
@@ -47,6 +49,19 @@ class FailureRecord:
     created_at: str
 
 
+@dataclass(frozen=True)
+class NeighborMatch:
+    service_request_id: str
+    requested_datetime: str
+    lat: float
+    long: float
+    media_url: str
+    address: str | None
+    service_name: str | None
+    service_subtype: str | None
+    distance: float
+
+
 def utcnow_iso8601() -> str:
     """Return current UTC timestamp in ISO8601 format with trailing Z."""
     return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -61,6 +76,7 @@ class SQLiteEmbeddingStore:
         self.conn = sqlite3.connect(self.db_path)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
+        self._sqlite_vec_loaded = False
 
     def close(self) -> None:
         self.conn.close()
@@ -153,6 +169,47 @@ class SQLiteEmbeddingStore:
         except Exception:
             self.conn.rollback()
             raise
+
+    def enable_sqlite_vec(self, *, required: bool = False) -> bool:
+        """Load sqlite-vec extension functions into this SQLite connection."""
+        if self._sqlite_vec_loaded:
+            return True
+
+        try:
+            import sqlite_vec  # type: ignore
+        except Exception as exc:
+            if required:
+                raise RuntimeError(
+                    "sqlite-vec is not installed. Install it with `uv add sqlite-vec`."
+                ) from exc
+            logger.warning("sqlite-vec not installed: %s", exc)
+            return False
+
+        try:
+            self.conn.enable_load_extension(True)
+        except Exception as exc:
+            if required:
+                raise RuntimeError(
+                    "This Python/SQLite build cannot load extensions. "
+                    "Use a build that supports SQLite extensions."
+                ) from exc
+            logger.warning("SQLite extension loading not available: %s", exc)
+            return False
+
+        try:
+            sqlite_vec.load(self.conn)
+            self._sqlite_vec_loaded = True
+            return True
+        except Exception as exc:
+            if required:
+                raise RuntimeError(f"Failed to load sqlite-vec extension: {exc}") from exc
+            logger.warning("Failed to load sqlite-vec extension: %s", exc)
+            return False
+        finally:
+            try:
+                self.conn.enable_load_extension(False)
+            except Exception:
+                pass
 
     def get_existing_ids(self, request_ids: Sequence[str], chunk_size: int = 500) -> set[str]:
         if not request_ids:
@@ -271,3 +328,123 @@ class SQLiteEmbeddingStore:
         )
         self.conn.commit()
         return self.conn.total_changes - before
+
+    def get_success_embedding(self, service_request_id: str) -> np.ndarray | None:
+        """Return a float32 embedding for a successful request id, or None."""
+        row = self.conn.execute(
+            f"""
+            SELECT embedding, embedding_dim
+            FROM {CASE_EMBEDDINGS_TABLE}
+            WHERE service_request_id = ?
+              AND status = 'SUCCESS'
+              AND embedding IS NOT NULL
+            """,
+            (service_request_id,),
+        ).fetchone()
+        if row is None:
+            return None
+
+        embedding_blob = row["embedding"]
+        embedding_dim = row["embedding_dim"]
+        if embedding_blob is None or embedding_dim is None:
+            return None
+
+        vector = np.frombuffer(embedding_blob, dtype=np.float32, count=int(embedding_dim))
+        if vector.size != int(embedding_dim):
+            raise RuntimeError(
+                f"Corrupt embedding for service_request_id={service_request_id}: "
+                f"expected {embedding_dim} float32 values, got {vector.size}"
+            )
+        return vector.copy()
+
+    def query_nearest_neighbors(
+        self,
+        query_embedding: np.ndarray,
+        *,
+        limit: int = 10,
+        metric: str = "l2",
+        exclude_service_request_id: str | None = None,
+    ) -> list[NeighborMatch]:
+        """Return nearest embeddings using sqlite-vec distance functions."""
+        if limit <= 0:
+            raise ValueError("limit must be > 0")
+        if not self.enable_sqlite_vec(required=True):
+            raise RuntimeError("sqlite-vec is not enabled")
+
+        query_vec = np.asarray(query_embedding, dtype=np.float32).reshape(-1)
+        if query_vec.size == 0:
+            raise ValueError("query_embedding must have at least one element")
+
+        distance_function_by_metric = {
+            "l2": "vec_distance_L2",
+            "l1": "vec_distance_L1",
+            "cosine": "vec_distance_cosine",
+        }
+        if metric not in distance_function_by_metric:
+            raise ValueError("metric must be one of: l2, l1, cosine")
+        distance_function = distance_function_by_metric[metric]
+
+        exclude_sql = ""
+        params: list[object] = [query_vec, int(query_vec.size)]
+        if exclude_service_request_id is not None:
+            exclude_sql = "AND service_request_id != ?"
+            params.append(exclude_service_request_id)
+        params.append(limit)
+
+        rows = self.conn.execute(
+            f"""
+            SELECT
+                service_request_id,
+                requested_datetime,
+                lat,
+                long,
+                media_url,
+                address,
+                service_name,
+                service_subtype,
+                {distance_function}(embedding, ?) AS distance
+            FROM {CASE_EMBEDDINGS_TABLE}
+            WHERE status = 'SUCCESS'
+              AND embedding IS NOT NULL
+              AND embedding_dim = ?
+              {exclude_sql}
+            ORDER BY distance ASC
+            LIMIT ?
+            """,
+            tuple(params),
+        ).fetchall()
+
+        return [
+            NeighborMatch(
+                service_request_id=str(row["service_request_id"]),
+                requested_datetime=str(row["requested_datetime"]),
+                lat=float(row["lat"]),
+                long=float(row["long"]),
+                media_url=str(row["media_url"]),
+                address=row["address"],
+                service_name=row["service_name"],
+                service_subtype=row["service_subtype"],
+                distance=float(row["distance"]),
+            )
+            for row in rows
+        ]
+
+    def query_neighbors_for_request_id(
+        self,
+        service_request_id: str,
+        *,
+        limit: int = 10,
+        metric: str = "l2",
+    ) -> list[NeighborMatch]:
+        """Find nearest neighbors to an existing successful request embedding."""
+        query_embedding = self.get_success_embedding(service_request_id)
+        if query_embedding is None:
+            raise ValueError(
+                f"No successful embedding found for service_request_id={service_request_id}"
+            )
+        return self.query_nearest_neighbors(
+            query_embedding,
+            limit=limit,
+            metric=metric,
+            exclude_service_request_id=service_request_id,
+        )

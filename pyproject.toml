@@ -12,4 +12,5 @@ dependencies = [
     "safetensors",
     "requests",
     "numpy",
+    "sqlite-vec>=0.1.6",
 ]

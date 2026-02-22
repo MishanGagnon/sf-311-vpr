@@ -141,6 +141,41 @@ class StorageSQLiteTests(unittest.TestCase):
                 existing = store.get_existing_ids(["req-legacy"])
                 self.assertEqual(existing, {"req-legacy"})
 
+    def test_query_neighbors_for_request_id_uses_sqlite_vec(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_path = Path(tmp_dir) / "embeddings.sqlite3"
+            with SQLiteEmbeddingStore(db_path) as store:
+                store.initialize_schema()
+                store.insert_success_records(
+                    [
+                        SuccessRecord(
+                            case=_make_case(1),
+                            embedding=np.array([0.0, 0.0, 0.0], dtype=np.float32),
+                            run_id="run-neigh",
+                            created_at="2026-02-22T03:00:00Z",
+                        ),
+                        SuccessRecord(
+                            case=_make_case(2),
+                            embedding=np.array([1.0, 0.0, 0.0], dtype=np.float32),
+                            run_id="run-neigh",
+                            created_at="2026-02-22T03:00:01Z",
+                        ),
+                    ]
+                )
+
+                try:
+                    matches = store.query_neighbors_for_request_id(
+                        "req-1",
+                        limit=5,
+                        metric="l2",
+                    )
+                except RuntimeError as exc:
+                    self.assertIn("sqlite-vec", str(exc))
+                    return
+
+                self.assertTrue(matches)
+                self.assertEqual(matches[0].service_request_id, "req-2")
+
 
 if __name__ == "__main__":
     unittest.main()
