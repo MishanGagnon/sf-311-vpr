@@ -11,4 +11,5 @@ dependencies = [
     "huggingface_hub",
     "safetensors",
     "requests",
+    "numpy",
 ]

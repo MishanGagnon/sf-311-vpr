@@ -764,6 +764,7 @@ version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
     { name = "huggingface-hub" },
+    { name = "numpy" },
     { name = "pillow" },
     { name = "requests" },
     { name = "safetensors" },
@@ -774,6 +775,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "huggingface-hub" },
+    { name = "numpy" },
     { name = "pillow" },
     { name = "requests" },
     { name = "safetensors" },
