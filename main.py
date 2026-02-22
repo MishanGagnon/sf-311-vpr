@@ -59,6 +59,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Per-image download timeout in seconds",
     )
     ingest.add_argument(
+        "--page-fetch-retries",
+        type=int,
+        default=3,
+        help="Retries for transient SF311 page-fetch failures (5xx/429/timeouts)",
+    )
+    ingest.add_argument(
+        "--page-fetch-backoff-s",
+        type=float,
+        default=0.75,
+        help="Initial backoff delay in seconds for page-fetch retries",
+    )
+    ingest.add_argument(
         "--log-level",
         type=str,
         default="INFO",
@@ -144,10 +156,15 @@ def main() -> None:
                 order=args.order,
                 max_cases=args.max_cases,
                 request_timeout_s=args.request_timeout_s,
+                page_fetch_retries=args.page_fetch_retries,
+                page_fetch_backoff_s=args.page_fetch_backoff_s,
             )
         except ValueError as exc:
             parser.error(str(exc))
             return
+        except Exception as exc:
+            logging.getLogger(__name__).error("Ingest failed: %s", exc)
+            raise SystemExit(1)
 
         logging.getLogger(__name__).info(
             "Run summary run_id=%s window=[%s, %s) fetched=%s skipped=%s success=%s failed=%s elapsed=%.2fs",

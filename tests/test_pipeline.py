@@ -7,6 +7,7 @@ from io import BytesIO
 from pathlib import Path
 
 import numpy as np
+import requests
 from PIL import Image
 
 from fetch_sf311 import SF311Case
@@ -76,6 +77,13 @@ def _fetch_once(cases: list[SF311Case]):
 def _fake_embed_from_bytes(images: list[bytes], batch_size: int = 16, log_timings: bool = False) -> np.ndarray:
     vectors = [np.full((4,), idx + 1, dtype=np.float32) for idx, _ in enumerate(images)]
     return np.vstack(vectors)
+
+
+def _http_500_error() -> requests.HTTPError:
+    response = requests.Response()
+    response.status_code = 500
+    response.url = "https://data.sfgov.org/resource/vw6y-z8j6.json"
+    return requests.HTTPError("500 Server Error", response=response)
 
 
 class PipelineTests(unittest.TestCase):
@@ -202,6 +210,83 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(summary_second.failed_terminal, 0)
             self.assertEqual(summary_second.skipped_existing, 1)
             self.assertEqual(counter_second["calls"], 0)
+
+    def test_transient_page_fetch_error_retries_and_recovers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_path = Path(tmp_dir) / "embeddings.sqlite3"
+            case = _make_case("req-retry", "https://example.com/retry.png")
+            media_payloads = {case.media_url: _make_png_bytes((123, 33, 90))}
+            fetch_calls = {"count": 0}
+
+            def flaky_fetch_page(
+                *,
+                offset: int,
+                limit: int,
+                order: str,
+                start_requested_datetime: str,
+                end_requested_datetime: str,
+            ) -> list[SF311Case]:
+                fetch_calls["count"] += 1
+                if fetch_calls["count"] == 1:
+                    raise _http_500_error()
+                if offset == 0:
+                    return [case]
+                return []
+
+            summary = run_embedding_ingest(
+                db_path=db_path,
+                last_days=1,
+                last_hours=None,
+                start_datetime=None,
+                end_datetime=None,
+                page_limit=10,
+                embed_batch_size=1,
+                order="newest",
+                page_fetch_retries=2,
+                page_fetch_backoff_s=0.0,
+                fetch_page_fn=flaky_fetch_page,
+                embed_from_bytes_fn=_fake_embed_from_bytes,
+                session_factory=lambda: _FakeDownloadSession(media_payloads, {"calls": 0}),
+            )
+
+            self.assertGreaterEqual(fetch_calls["count"], 2)
+            self.assertEqual(summary.fetched_cases, 1)
+            self.assertEqual(summary.embedded_success, 1)
+
+    def test_persistent_page_fetch_error_stops_gracefully(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_path = Path(tmp_dir) / "embeddings.sqlite3"
+
+            def failing_fetch_page(
+                *,
+                offset: int,
+                limit: int,
+                order: str,
+                start_requested_datetime: str,
+                end_requested_datetime: str,
+            ) -> list[SF311Case]:
+                raise _http_500_error()
+
+            summary = run_embedding_ingest(
+                db_path=db_path,
+                last_days=1,
+                last_hours=None,
+                start_datetime=None,
+                end_datetime=None,
+                page_limit=10,
+                embed_batch_size=1,
+                order="newest",
+                page_fetch_retries=1,
+                page_fetch_backoff_s=0.0,
+                fetch_page_fn=failing_fetch_page,
+                embed_from_bytes_fn=_fake_embed_from_bytes,
+                session_factory=lambda: _FakeDownloadSession({}, {"calls": 0}),
+            )
+
+            self.assertEqual(summary.fetched_cases, 0)
+            self.assertEqual(summary.pages, 0)
+            self.assertEqual(summary.embedded_success, 0)
+            self.assertEqual(summary.failed_terminal, 0)
 
 
 if __name__ == "__main__":

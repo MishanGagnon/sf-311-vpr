@@ -54,6 +54,61 @@ def _truncate_reason(reason: str, max_len: int = 500) -> str:
     return reason[: max_len - 3] + "..."
 
 
+def _is_retryable_fetch_error(exc: Exception) -> bool:
+    if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
+        return True
+    if isinstance(exc, requests.HTTPError):
+        response = exc.response
+        if response is None:
+            return False
+        return response.status_code in {408, 425, 429, 500, 502, 503, 504}
+    return False
+
+
+def _fetch_page_with_retries(
+    *,
+    fetch_page_fn: FetchPageFn,
+    offset: int,
+    limit: int,
+    order: str,
+    start_requested_datetime: str,
+    end_requested_datetime: str,
+    max_retries: int,
+    backoff_s: float,
+) -> list[SF311Case]:
+    last_exc: Exception | None = None
+    attempts = max_retries + 1
+    for attempt in range(1, attempts + 1):
+        try:
+            return fetch_page_fn(
+                offset=offset,
+                limit=limit,
+                order=order,
+                start_requested_datetime=start_requested_datetime,
+                end_requested_datetime=end_requested_datetime,
+            )
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= attempts or not _is_retryable_fetch_error(exc):
+                raise
+
+            sleep_s = backoff_s * (2 ** (attempt - 1))
+            logger.warning(
+                "SF311 page fetch failed (attempt=%s/%s offset=%s limit=%s): %s. Retrying in %.2fs",
+                attempt,
+                attempts,
+                offset,
+                limit,
+                exc,
+                sleep_s,
+            )
+            time.sleep(sleep_s)
+
+    if last_exc is not None:
+        raise last_exc
+    return []
+
+
 def _download_image_bytes(session: requests.Session, case: SF311Case, timeout_s: float) -> bytes:
     response = session.get(case.media_url, timeout=timeout_s, allow_redirects=True)
     response.raise_for_status()
@@ -76,6 +131,13 @@ def _embed_and_persist_batch(
     flush_reason: str,
     embed_from_bytes_fn: EmbedFromBytesFn,
 ) -> tuple[int, int]:
+    logger.info(
+        "Embedding batch start run_id=%s reason=%s batch_size=%s request_id_span=%s",
+        run_id,
+        flush_reason,
+        len(cases),
+        _request_id_span(cases),
+    )
     try:
         embeddings = embed_from_bytes_fn(
             image_bytes_batch,
@@ -87,6 +149,15 @@ def _embed_and_persist_batch(
                 "Embedding output mismatch: "
                 f"expected {len(cases)} rows, got {embeddings.shape[0]}"
             )
+        embedding_dim = int(embeddings.shape[1]) if embeddings.ndim > 1 else int(embeddings.size)
+        logger.info(
+            "Embedding batch computed run_id=%s reason=%s batch_size=%s embedding_dim=%s request_id_span=%s",
+            run_id,
+            flush_reason,
+            len(cases),
+            embedding_dim,
+            _request_id_span(cases),
+        )
 
         created_at = utcnow_iso8601()
         success_records = [
@@ -146,6 +217,8 @@ def run_embedding_ingest(
     order: str = "newest",
     max_cases: int | None = None,
     request_timeout_s: float = 3.0,
+    page_fetch_retries: int = 3,
+    page_fetch_backoff_s: float = 0.75,
     fetch_page_fn: FetchPageFn = fetch_sf311_page,
     embed_from_bytes_fn: EmbedFromBytesFn | None = None,
     session_factory: SessionFactory = requests.Session,
@@ -157,6 +230,10 @@ def run_embedding_ingest(
         raise ValueError("embed_batch_size must be > 0")
     if max_cases is not None and max_cases <= 0:
         raise ValueError("max_cases must be > 0 when provided")
+    if page_fetch_retries < 0:
+        raise ValueError("page_fetch_retries must be >= 0")
+    if page_fetch_backoff_s < 0:
+        raise ValueError("page_fetch_backoff_s must be >= 0")
     if order not in {"newest", "oldest"}:
         raise ValueError("order must be 'newest' or 'oldest'")
 
@@ -205,13 +282,29 @@ def run_embedding_ingest(
                 if max_cases is not None and fetched_cases >= max_cases:
                     break
 
-                page_cases = fetch_page_fn(
-                    offset=offset,
-                    limit=page_limit,
-                    order=order,
-                    start_requested_datetime=window.start_requested_datetime,
-                    end_requested_datetime=window.end_requested_datetime,
-                )
+                try:
+                    page_cases = _fetch_page_with_retries(
+                        fetch_page_fn=fetch_page_fn,
+                        offset=offset,
+                        limit=page_limit,
+                        order=order,
+                        start_requested_datetime=window.start_requested_datetime,
+                        end_requested_datetime=window.end_requested_datetime,
+                        max_retries=page_fetch_retries,
+                        backoff_s=page_fetch_backoff_s,
+                    )
+                except Exception as exc:
+                    if not isinstance(exc, (requests.RequestException, RuntimeError)):
+                        raise
+                    logger.error(
+                        "Stopping ingest run_id=%s due to SF311 page fetch failure at offset=%s "
+                        "after retries=%s: %s",
+                        run_id,
+                        offset,
+                        page_fetch_retries,
+                        exc,
+                    )
+                    break
                 if not page_cases:
                     break
 
@@ -230,7 +323,10 @@ def run_embedding_ingest(
                 to_process = [case for case in page_cases if case.service_request_id not in existing_ids]
 
                 page_failures: list[FailureRecord] = []
+                download_attempts = 0
+                download_successes = 0
                 for case in to_process:
+                    download_attempts += 1
                     try:
                         image_bytes = _download_image_bytes(session, case, timeout_s=request_timeout_s)
                     except Exception as exc:
@@ -246,6 +342,7 @@ def run_embedding_ingest(
 
                     pending_cases.append(case)
                     pending_images.append(image_bytes)
+                    download_successes += 1
 
                     if len(pending_images) >= embed_batch_size:
                         batch_cases = pending_cases[:embed_batch_size]
@@ -267,6 +364,15 @@ def run_embedding_ingest(
 
                 inserted_page_failures = store.insert_failure_records(page_failures)
                 failed_terminal += inserted_page_failures
+                logger.info(
+                    "Download stage complete run_id=%s page=%s attempted=%s downloaded=%s failed=%s embedding_buffer_size=%s",
+                    run_id,
+                    pages,
+                    download_attempts,
+                    download_successes,
+                    inserted_page_failures,
+                    len(pending_images),
+                )
                 if inserted_page_failures:
                     logger.info(
                         "Persisted download failures run_id=%s page=%s inserted_failed=%s",
