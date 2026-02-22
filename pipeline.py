@@ -38,6 +38,16 @@ class IngestRunSummary:
     elapsed_s: float
 
 
+def _request_id_span(cases: list[SF311Case]) -> str:
+    if not cases:
+        return "none"
+    first = cases[0].service_request_id
+    last = cases[-1].service_request_id
+    if first == last:
+        return first
+    return f"{first}..{last}"
+
+
 def _truncate_reason(reason: str, max_len: int = 500) -> str:
     if len(reason) <= max_len:
         return reason
@@ -63,6 +73,7 @@ def _embed_and_persist_batch(
     image_bytes_batch: list[bytes],
     embed_batch_size: int,
     run_id: str,
+    flush_reason: str,
     embed_from_bytes_fn: EmbedFromBytesFn,
 ) -> tuple[int, int]:
     try:
@@ -88,6 +99,14 @@ def _embed_and_persist_batch(
             for idx, case in enumerate(cases)
         ]
         inserted = store.insert_success_records(success_records)
+        logger.info(
+            "Batch persisted run_id=%s reason=%s attempted=%s inserted_success=%s request_id_span=%s",
+            run_id,
+            flush_reason,
+            len(cases),
+            inserted,
+            _request_id_span(cases),
+        )
         return inserted, 0
     except Exception as exc:
         reason = _truncate_reason(f"embedding_error: {exc}")
@@ -104,6 +123,14 @@ def _embed_and_persist_batch(
             for case in cases
         ]
         inserted = store.insert_failure_records(failure_records)
+        logger.warning(
+            "Batch persisted as failures run_id=%s reason=%s attempted=%s inserted_failed=%s request_id_span=%s",
+            run_id,
+            flush_reason,
+            len(cases),
+            inserted,
+            _request_id_span(cases),
+        )
         return 0, inserted
 
 
@@ -232,12 +259,21 @@ def run_embedding_ingest(
                             image_bytes_batch=batch_images,
                             embed_batch_size=embed_batch_size,
                             run_id=run_id,
+                            flush_reason="buffer_full",
                             embed_from_bytes_fn=embed_from_bytes_fn,
                         )
                         embedded_success += inserted_success
                         failed_terminal += inserted_failures
 
-                failed_terminal += store.insert_failure_records(page_failures)
+                inserted_page_failures = store.insert_failure_records(page_failures)
+                failed_terminal += inserted_page_failures
+                if inserted_page_failures:
+                    logger.info(
+                        "Persisted download failures run_id=%s page=%s inserted_failed=%s",
+                        run_id,
+                        pages,
+                        inserted_page_failures,
+                    )
 
                 logger.info(
                     "Progress run_id=%s page=%s fetched=%s skipped_existing=%s embedded_success=%s failed_terminal=%s",
@@ -256,6 +292,7 @@ def run_embedding_ingest(
                     image_bytes_batch=pending_images,
                     embed_batch_size=embed_batch_size,
                     run_id=run_id,
+                    flush_reason="final_flush",
                     embed_from_bytes_fn=embed_from_bytes_fn,
                 )
                 embedded_success += inserted_success
