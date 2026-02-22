@@ -213,7 +213,7 @@ def run_embedding_ingest(
     start_datetime: str | None,
     end_datetime: str | None,
     page_limit: int = 500,
-    embed_batch_size: int = 24,
+    embed_batch_size: int = 16,
     order: str = "newest",
     max_cases: int | None = None,
     request_timeout_s: float = 3.0,
