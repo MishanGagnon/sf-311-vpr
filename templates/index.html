@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SF311 Visual Neighbor Search</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Syne:wght@500;700;800&family=Manrope:wght@400;500;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="{{ url_for('static', filename='site.css') }}" />
+  </head>
+  <body>
+    <div class="texture"></div>
+    <main class="layout">
+      <header class="hero">
+        <p class="eyebrow">SF311 Visual Search</p>
+        <h1>Upload One Photo. Surface The Closest Cases.</h1>
+        <p class="hero-copy">
+          Query your stored embeddings with sqlite-vec KNN and inspect matching reports instantly.
+        </p>
+      </header>
+
+      <section class="panel query-panel">
+        <form method="post" action="/search" enctype="multipart/form-data" class="query-form">
+          <label class="field field-file">
+            <span>Query Image</span>
+            <input type="file" name="query_image" accept="image/*" required />
+          </label>
+
+          <label class="field">
+            <span>Distance Metric</span>
+            <select name="metric">
+              <option value="cosine" {% if metric == 'cosine' %}selected{% endif %}>Cosine</option>
+              <option value="l2" {% if metric == 'l2' %}selected{% endif %}>L2</option>
+              <option value="l1" {% if metric == 'l1' %}selected{% endif %}>L1</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>Results</span>
+            <input type="number" name="limit" min="1" max="30" value="{{ limit }}" />
+          </label>
+
+          <button type="submit">Find Neighbors</button>
+        </form>
+
+        {% if error %}
+        <p class="error">{{ error }}</p>
+        {% endif %}
+
+        {% if query_preview %}
+        <figure class="query-preview">
+          <figcaption>Uploaded Query</figcaption>
+          <img src="{{ query_preview }}" alt="Uploaded query image" />
+        </figure>
+        {% endif %}
+      </section>
+
+      {% if matches is not none %}
+      <section class="panel results-panel">
+        <div class="results-head">
+          <h2>Nearest Matches</h2>
+          <p>{{ matches|length }} result{% if matches|length != 1 %}s{% endif %}</p>
+        </div>
+
+        {% if matches %}
+        <div class="results-grid">
+          {% for match in matches %}
+          <article class="result-card" style="--card-index: {{ loop.index0 }}">
+            <a class="thumb" href="{{ match.media_url }}" target="_blank" rel="noopener noreferrer">
+              <img
+                src="{{ match.media_url }}"
+                alt="Match for {{ match.service_request_id }}"
+                loading="lazy"
+                onerror="this.closest('.thumb').classList.add('broken'); this.remove();"
+              />
+              <span class="broken-label">Image unavailable</span>
+            </a>
+
+            <div class="meta">
+              <p><span>ID</span><code>{{ match.service_request_id }}</code></p>
+              <p><span>Distance</span><strong>{{ '%.6f'|format(match.distance) }}</strong></p>
+              <p><span>Requested</span>{{ match.requested_datetime }}</p>
+              <p><span>Service</span>{{ match.service_name or 'Unknown' }}</p>
+              <p><span>Subtype</span>{{ match.service_subtype or 'Unknown' }}</p>
+            </div>
+          </article>
+          {% endfor %}
+        </div>
+        {% else %}
+        <p class="empty">No matches found. Make sure your database contains successful embeddings.</p>
+        {% endif %}
+      </section>
+      {% endif %}
+    </main>
+  </body>
+</html>

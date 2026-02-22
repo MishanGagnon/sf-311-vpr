@@ -99,6 +99,25 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"),
     )
 
+    web = subparsers.add_parser(
+        "web",
+        help="Run a local web UI for image upload and nearest-neighbor search",
+    )
+    web.add_argument(
+        "--db-path",
+        type=Path,
+        default=Path(__file__).parent / "data" / "sf311_embeddings.sqlite3",
+        help="Path to SQLite database file",
+    )
+    web.add_argument("--host", type=str, default="127.0.0.1", help="Web server bind host")
+    web.add_argument("--port", type=int, default=8000, help="Web server port")
+    web.add_argument(
+        "--log-level",
+        type=str,
+        default="INFO",
+        choices=("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"),
+    )
+
     return parser
 
 
@@ -174,6 +193,18 @@ def main() -> None:
                 match.service_name,
                 match.service_subtype,
             )
+    elif args.command == "web":
+        try:
+            from web_app import run_web_app
+        except ModuleNotFoundError as exc:
+            parser.error(f"Missing web dependency: {exc}. Install with `uv add flask`.")
+            return
+
+        run_web_app(
+            db_path=args.db_path,
+            host=args.host,
+            port=args.port,
+        )
 
 
 if __name__ == "__main__":
