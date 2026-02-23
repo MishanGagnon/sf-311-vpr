@@ -3,18 +3,24 @@
 from __future__ import annotations
 
 import logging
+import inspect
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from io import BytesIO
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 
 import numpy as np
 import requests
 from PIL import Image
 
-from fetch_sf311 import SF311Case, fetch_sf311_page
+from fetch_sf311 import (
+    SF311Case,
+    fetch_sf311_page,
+    is_cloudinary_stitched_media_url,
+    resolve_case_primary_media_url,
+)
 from storage_sqlite import FailureRecord, SQLiteEmbeddingStore, SuccessRecord, utcnow_iso8601
 from time_windows import resolve_time_window
 
@@ -23,6 +29,7 @@ logger = logging.getLogger(__name__)
 FetchPageFn = Callable[..., list[SF311Case]]
 EmbedFromBytesFn = Callable[..., np.ndarray]
 SessionFactory = Callable[[], requests.Session]
+ResolveMediaUrlFn = Callable[..., str | None]
 
 
 @dataclass(frozen=True)
@@ -54,6 +61,41 @@ def _truncate_reason(reason: str, max_len: int = 500) -> str:
     return reason[: max_len - 3] + "..."
 
 
+def _normalize_retry_reason_substrings(
+    retry_reason_substrings: Sequence[str] | None,
+) -> tuple[str, ...]:
+    if not retry_reason_substrings:
+        return ()
+    normalized = tuple(value.strip().lower() for value in retry_reason_substrings if value.strip())
+    return normalized
+
+
+def _matches_retry_reason(failure_reason: str | None, retry_reason_substrings: tuple[str, ...]) -> bool:
+    if not retry_reason_substrings:
+        return False
+    if not failure_reason:
+        return False
+    reason = failure_reason.lower()
+    return any(needle in reason for needle in retry_reason_substrings)
+
+
+def _should_retry_existing_record(
+    *,
+    status: str,
+    media_url: str,
+    failure_reason: str | None,
+    retry_reason_substrings: tuple[str, ...],
+    retry_stitched_media_failures: bool,
+) -> bool:
+    if retry_stitched_media_failures and is_cloudinary_stitched_media_url(media_url):
+        return True
+    if status != "FAILED":
+        return False
+    if _matches_retry_reason(failure_reason, retry_reason_substrings):
+        return True
+    return False
+
+
 def _is_retryable_fetch_error(exc: Exception) -> bool:
     if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
         return True
@@ -73,20 +115,26 @@ def _fetch_page_with_retries(
     order: str,
     start_requested_datetime: str,
     end_requested_datetime: str,
+    session: requests.Session | None,
     max_retries: int,
     backoff_s: float,
 ) -> list[SF311Case]:
+    signature = inspect.signature(fetch_page_fn)
+    supports_session = "session" in signature.parameters
     last_exc: Exception | None = None
     attempts = max_retries + 1
     for attempt in range(1, attempts + 1):
         try:
-            return fetch_page_fn(
-                offset=offset,
-                limit=limit,
-                order=order,
-                start_requested_datetime=start_requested_datetime,
-                end_requested_datetime=end_requested_datetime,
-            )
+            kwargs: dict[str, object] = {
+                "offset": offset,
+                "limit": limit,
+                "order": order,
+                "start_requested_datetime": start_requested_datetime,
+                "end_requested_datetime": end_requested_datetime,
+            }
+            if supports_session and session is not None:
+                kwargs["session"] = session
+            return fetch_page_fn(**kwargs)
         except Exception as exc:
             last_exc = exc
             if attempt >= attempts or not _is_retryable_fetch_error(exc):
@@ -109,8 +157,25 @@ def _fetch_page_with_retries(
     return []
 
 
-def _download_image_bytes(session: requests.Session, case: SF311Case, timeout_s: float) -> bytes:
-    response = session.get(case.media_url, timeout=timeout_s, allow_redirects=True)
+def _download_image_bytes(
+    session: requests.Session,
+    case: SF311Case,
+    timeout_s: float,
+    resolve_media_url_fn: ResolveMediaUrlFn,
+) -> tuple[bytes, str]:
+    resolved_media_url = resolve_media_url_fn(
+        case=case,
+        session=session,
+        timeout_s=timeout_s,
+    )
+    download_url = resolved_media_url or case.media_url
+    if resolved_media_url and resolved_media_url != case.media_url:
+        logger.info(
+            "Resolved media URL for service_request_id=%s from attachment endpoint to direct image URL",
+            case.service_request_id,
+        )
+
+    response = session.get(download_url, timeout=timeout_s, allow_redirects=True)
     response.raise_for_status()
     content = response.content
 
@@ -118,7 +183,7 @@ def _download_image_bytes(session: requests.Session, case: SF311Case, timeout_s:
     with Image.open(BytesIO(content)) as img_in:
         img_in.convert("RGB")
 
-    return content
+    return content, download_url
 
 
 def _embed_and_persist_batch(
@@ -221,6 +286,9 @@ def run_embedding_ingest(
     page_fetch_backoff_s: float = 0.75,
     fetch_page_fn: FetchPageFn = fetch_sf311_page,
     embed_from_bytes_fn: EmbedFromBytesFn | None = None,
+    resolve_media_url_fn: ResolveMediaUrlFn = resolve_case_primary_media_url,
+    retry_failed_reason_substrings: Sequence[str] | None = None,
+    retry_stitched_media_failures: bool = False,
     session_factory: SessionFactory = requests.Session,
 ) -> IngestRunSummary:
     """Run incremental SF311 ingest for a requested time window."""
@@ -236,6 +304,7 @@ def run_embedding_ingest(
         raise ValueError("page_fetch_backoff_s must be >= 0")
     if order not in {"newest", "oldest"}:
         raise ValueError("order must be 'newest' or 'oldest'")
+    retry_reason_filters = _normalize_retry_reason_substrings(retry_failed_reason_substrings)
 
     window = resolve_time_window(
         last_days=last_days,
@@ -262,6 +331,13 @@ def run_embedding_ingest(
         embed_batch_size,
         order,
     )
+    if retry_reason_filters:
+        logger.info(
+            "Retrying previously failed records with failure reasons containing any of: %s",
+            ", ".join(retry_reason_filters),
+        )
+    if retry_stitched_media_failures:
+        logger.info("Retrying previously processed records whose media_url is stitched Cloudinary format")
 
     fetched_cases = 0
     pages = 0
@@ -290,6 +366,7 @@ def run_embedding_ingest(
                         order=order,
                         start_requested_datetime=window.start_requested_datetime,
                         end_requested_datetime=window.end_requested_datetime,
+                        session=session,
                         max_retries=page_fetch_retries,
                         backoff_s=page_fetch_backoff_s,
                     )
@@ -309,7 +386,7 @@ def run_embedding_ingest(
                     break
 
                 pages += 1
-                offset += len(page_cases)
+                offset += page_limit
 
                 if max_cases is not None:
                     remaining = max_cases - fetched_cases
@@ -317,10 +394,34 @@ def run_embedding_ingest(
 
                 fetched_cases += len(page_cases)
                 request_ids = [case.service_request_id for case in page_cases]
-                existing_ids = store.get_existing_ids(request_ids)
-                skipped_existing += len(existing_ids)
+                existing_records = store.get_existing_records(request_ids)
+                retryable_ids: set[str] = set()
+                if retry_reason_filters or retry_stitched_media_failures:
+                    retryable_ids = {
+                        request_id
+                        for request_id, record in existing_records.items()
+                        if _should_retry_existing_record(
+                            status=record.status,
+                            media_url=record.media_url,
+                            failure_reason=record.failure_reason,
+                            retry_reason_substrings=retry_reason_filters,
+                            retry_stitched_media_failures=retry_stitched_media_failures,
+                        )
+                    }
+                    if retryable_ids:
+                        deleted = store.delete_records_by_ids(sorted(retryable_ids))
+                        logger.info(
+                            "Retry window run_id=%s page=%s matched_retryable_failed=%s deleted_for_retry=%s",
+                            run_id,
+                            pages,
+                            len(retryable_ids),
+                            deleted,
+                        )
 
-                to_process = [case for case in page_cases if case.service_request_id not in existing_ids]
+                skip_ids = set(existing_records.keys()) - retryable_ids
+                skipped_existing += len(skip_ids)
+
+                to_process = [case for case in page_cases if case.service_request_id not in skip_ids]
 
                 page_failures: list[FailureRecord] = []
                 download_attempts = 0
@@ -328,7 +429,12 @@ def run_embedding_ingest(
                 for case in to_process:
                     download_attempts += 1
                     try:
-                        image_bytes = _download_image_bytes(session, case, timeout_s=request_timeout_s)
+                        image_bytes, resolved_media_url = _download_image_bytes(
+                            session,
+                            case,
+                            timeout_s=request_timeout_s,
+                            resolve_media_url_fn=resolve_media_url_fn,
+                        )
                     except Exception as exc:
                         page_failures.append(
                             FailureRecord(
@@ -340,6 +446,8 @@ def run_embedding_ingest(
                         )
                         continue
 
+                    if resolved_media_url != case.media_url:
+                        case = replace(case, media_url=resolved_media_url)
                     pending_cases.append(case)
                     pending_images.append(image_bytes)
                     download_successes += 1

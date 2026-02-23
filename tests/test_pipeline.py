@@ -79,6 +79,10 @@ def _fake_embed_from_bytes(images: list[bytes], batch_size: int = 16, log_timing
     return np.vstack(vectors)
 
 
+def _noop_media_resolver(*, case: SF311Case, session, timeout_s: float) -> str | None:
+    return None
+
+
 def _http_500_error() -> requests.HTTPError:
     response = requests.Response()
     response.status_code = 500
@@ -287,6 +291,210 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(summary.pages, 0)
             self.assertEqual(summary.embedded_success, 0)
             self.assertEqual(summary.failed_terminal, 0)
+
+    def test_retry_failed_reason_reprocesses_matching_terminal_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_path = Path(tmp_dir) / "embeddings.sqlite3"
+            case = _make_case("req-retry-failed", "https://example.com/retry-failed.png")
+
+            first_payloads = {case.media_url: b"not-an-image"}
+            summary_first = run_embedding_ingest(
+                db_path=db_path,
+                last_days=1,
+                last_hours=None,
+                start_datetime=None,
+                end_datetime=None,
+                page_limit=10,
+                embed_batch_size=1,
+                order="newest",
+                fetch_page_fn=_fetch_once([case]),
+                embed_from_bytes_fn=_fake_embed_from_bytes,
+                resolve_media_url_fn=_noop_media_resolver,
+                session_factory=lambda: _FakeDownloadSession(first_payloads, {"calls": 0}),
+            )
+            self.assertEqual(summary_first.failed_terminal, 1)
+            self.assertEqual(summary_first.embedded_success, 0)
+
+            second_payloads = {case.media_url: _make_png_bytes((11, 22, 33))}
+            summary_second = run_embedding_ingest(
+                db_path=db_path,
+                last_days=1,
+                last_hours=None,
+                start_datetime=None,
+                end_datetime=None,
+                page_limit=10,
+                embed_batch_size=1,
+                order="newest",
+                fetch_page_fn=_fetch_once([case]),
+                embed_from_bytes_fn=_fake_embed_from_bytes,
+                resolve_media_url_fn=_noop_media_resolver,
+                retry_failed_reason_substrings=["cannot identify image file"],
+                session_factory=lambda: _FakeDownloadSession(second_payloads, {"calls": 0}),
+            )
+
+            self.assertEqual(summary_second.embedded_success, 1)
+            self.assertEqual(summary_second.failed_terminal, 0)
+            self.assertEqual(summary_second.skipped_existing, 0)
+
+            with sqlite3.connect(db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                row = conn.execute(
+                    "SELECT status, embedding, failure_reason FROM case_embeddings WHERE service_request_id = ?",
+                    ("req-retry-failed",),
+                ).fetchone()
+            self.assertEqual(row["status"], "SUCCESS")
+            self.assertIsNotNone(row["embedding"])
+            self.assertIsNone(row["failure_reason"])
+
+    def test_retry_stitched_media_failures_reprocesses_matching_failed_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_path = Path(tmp_dir) / "embeddings.sqlite3"
+            stitched_url = (
+                "https://spot-sf-res.cloudinary.com/image/upload/c_limit,h_748,w_364//"
+                "l_v1771553536:san-francisco:production:lptavjiht82sklnnfcpy/"
+                "c_limit,h_748,w_364/fl_layer_apply,g_north_west,x_394/"
+                "v1771553535/san-francisco/production/huo5izzpihyqhxlf5xiq.jpg"
+            )
+            case = _make_case("req-retry-stitched", stitched_url)
+
+            first_payloads = {case.media_url: RuntimeError("synthetic stitched download failure")}
+            summary_first = run_embedding_ingest(
+                db_path=db_path,
+                last_days=1,
+                last_hours=None,
+                start_datetime=None,
+                end_datetime=None,
+                page_limit=10,
+                embed_batch_size=1,
+                order="newest",
+                fetch_page_fn=_fetch_once([case]),
+                embed_from_bytes_fn=_fake_embed_from_bytes,
+                resolve_media_url_fn=_noop_media_resolver,
+                session_factory=lambda: _FakeDownloadSession(first_payloads, {"calls": 0}),
+            )
+            self.assertEqual(summary_first.failed_terminal, 1)
+            self.assertEqual(summary_first.embedded_success, 0)
+
+            second_payloads = {case.media_url: _make_png_bytes((44, 55, 66))}
+            summary_second = run_embedding_ingest(
+                db_path=db_path,
+                last_days=1,
+                last_hours=None,
+                start_datetime=None,
+                end_datetime=None,
+                page_limit=10,
+                embed_batch_size=1,
+                order="newest",
+                fetch_page_fn=_fetch_once([case]),
+                embed_from_bytes_fn=_fake_embed_from_bytes,
+                resolve_media_url_fn=_noop_media_resolver,
+                retry_stitched_media_failures=True,
+                session_factory=lambda: _FakeDownloadSession(second_payloads, {"calls": 0}),
+            )
+
+            self.assertEqual(summary_second.embedded_success, 1)
+            self.assertEqual(summary_second.failed_terminal, 0)
+            self.assertEqual(summary_second.skipped_existing, 0)
+
+            with sqlite3.connect(db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                row = conn.execute(
+                    "SELECT status, embedding, failure_reason FROM case_embeddings WHERE service_request_id = ?",
+                    ("req-retry-stitched",),
+                ).fetchone()
+            self.assertEqual(row["status"], "SUCCESS")
+            self.assertIsNotNone(row["embedding"])
+            self.assertIsNone(row["failure_reason"])
+
+    def test_retry_stitched_media_reprocesses_success_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_path = Path(tmp_dir) / "embeddings.sqlite3"
+            stitched_url = (
+                "https://spot-sf-res.cloudinary.com/image/upload/c_limit,h_748,w_364//"
+                "l_v1771553536:san-francisco:production:lptavjiht82sklnnfcpy/"
+                "c_limit,h_748,w_364/fl_layer_apply,g_north_west,x_394/"
+                "v1771553535/san-francisco/production/huo5izzpihyqhxlf5xiq.jpg"
+            )
+            case = _make_case("req-retry-success-stitched", stitched_url)
+
+            first_payloads = {case.media_url: _make_png_bytes((90, 20, 20))}
+            summary_first = run_embedding_ingest(
+                db_path=db_path,
+                last_days=1,
+                last_hours=None,
+                start_datetime=None,
+                end_datetime=None,
+                page_limit=10,
+                embed_batch_size=1,
+                order="newest",
+                fetch_page_fn=_fetch_once([case]),
+                embed_from_bytes_fn=_fake_embed_from_bytes,
+                resolve_media_url_fn=_noop_media_resolver,
+                session_factory=lambda: _FakeDownloadSession(first_payloads, {"calls": 0}),
+            )
+            self.assertEqual(summary_first.embedded_success, 1)
+            self.assertEqual(summary_first.skipped_existing, 0)
+
+            second_payloads = {case.media_url: _make_png_bytes((20, 90, 20))}
+            summary_second = run_embedding_ingest(
+                db_path=db_path,
+                last_days=1,
+                last_hours=None,
+                start_datetime=None,
+                end_datetime=None,
+                page_limit=10,
+                embed_batch_size=1,
+                order="newest",
+                fetch_page_fn=_fetch_once([case]),
+                embed_from_bytes_fn=_fake_embed_from_bytes,
+                resolve_media_url_fn=_noop_media_resolver,
+                retry_stitched_media_failures=True,
+                session_factory=lambda: _FakeDownloadSession(second_payloads, {"calls": 0}),
+            )
+
+            self.assertEqual(summary_second.embedded_success, 1)
+            self.assertEqual(summary_second.skipped_existing, 0)
+
+    def test_verint_media_url_can_be_resolved_before_download(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_path = Path(tmp_dir) / "embeddings.sqlite3"
+            verint_url = (
+                "https://sanfrancisco.form.us.empro.verintcloudservices.com/form/auto/"
+                "download_attachments?caseid=req-verint&formref=ABCD"
+            )
+            resolved_url = "https://example.com/resolved.png"
+            case = _make_case("req-verint", verint_url)
+            payloads = {resolved_url: _make_png_bytes((200, 10, 20))}
+
+            def resolver(*, case: SF311Case, session, timeout_s: float) -> str | None:
+                if "download_attachments" in case.media_url:
+                    return resolved_url
+                return None
+
+            summary = run_embedding_ingest(
+                db_path=db_path,
+                last_days=1,
+                last_hours=None,
+                start_datetime=None,
+                end_datetime=None,
+                page_limit=10,
+                embed_batch_size=1,
+                order="newest",
+                fetch_page_fn=_fetch_once([case]),
+                embed_from_bytes_fn=_fake_embed_from_bytes,
+                resolve_media_url_fn=resolver,
+                session_factory=lambda: _FakeDownloadSession(payloads, {"calls": 0}),
+            )
+
+            self.assertEqual(summary.embedded_success, 1)
+            with sqlite3.connect(db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                row = conn.execute(
+                    "SELECT media_url, status FROM case_embeddings WHERE service_request_id = ?",
+                    ("req-verint",),
+                ).fetchone()
+            self.assertEqual(row["status"], "SUCCESS")
+            self.assertEqual(row["media_url"], resolved_url)
 
 
 if __name__ == "__main__":

@@ -62,6 +62,14 @@ class NeighborMatch:
     distance: float
 
 
+@dataclass(frozen=True)
+class ExistingRecord:
+    service_request_id: str
+    status: str
+    media_url: str
+    failure_reason: str | None
+
+
 def utcnow_iso8601() -> str:
     """Return current UTC timestamp in ISO8601 format with trailing Z."""
     return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -212,21 +220,54 @@ class SQLiteEmbeddingStore:
                 pass
 
     def get_existing_ids(self, request_ids: Sequence[str], chunk_size: int = 500) -> set[str]:
-        if not request_ids:
-            return set()
+        existing_records = self.get_existing_records(request_ids, chunk_size=chunk_size)
+        return set(existing_records.keys())
 
-        existing: set[str] = set()
+    def get_existing_records(
+        self,
+        request_ids: Sequence[str],
+        chunk_size: int = 500,
+    ) -> dict[str, ExistingRecord]:
+        if not request_ids:
+            return {}
+
+        existing: dict[str, ExistingRecord] = {}
         for start in range(0, len(request_ids), chunk_size):
             chunk = request_ids[start : start + chunk_size]
             placeholders = ",".join("?" for _ in chunk)
             query = f"""
-                SELECT service_request_id
+                SELECT service_request_id, status, media_url, failure_reason
                 FROM {CASE_EMBEDDINGS_TABLE}
                 WHERE service_request_id IN ({placeholders})
             """
             rows = self.conn.execute(query, tuple(chunk)).fetchall()
-            existing.update(str(row["service_request_id"]) for row in rows)
+            for row in rows:
+                request_id = str(row["service_request_id"])
+                existing[request_id] = ExistingRecord(
+                    service_request_id=request_id,
+                    status=str(row["status"]),
+                    media_url=str(row["media_url"]),
+                    failure_reason=row["failure_reason"],
+                )
         return existing
+
+    def delete_records_by_ids(self, request_ids: Sequence[str], chunk_size: int = 500) -> int:
+        if not request_ids:
+            return 0
+
+        before = self.conn.total_changes
+        for start in range(0, len(request_ids), chunk_size):
+            chunk = request_ids[start : start + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            self.conn.execute(
+                f"""
+                DELETE FROM {CASE_EMBEDDINGS_TABLE}
+                WHERE service_request_id IN ({placeholders})
+                """,
+                tuple(chunk),
+            )
+        self.conn.commit()
+        return self.conn.total_changes - before
 
     def insert_success_records(self, records: list[SuccessRecord]) -> int:
         if not records:

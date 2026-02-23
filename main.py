@@ -76,6 +76,25 @@ def _build_parser() -> argparse.ArgumentParser:
         default="INFO",
         choices=("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"),
     )
+    ingest.add_argument(
+        "--retry-failed-reason-contains",
+        action="append",
+        default=None,
+        help=(
+            "Retry previously FAILED records whose failure_reason contains this substring "
+            "(case-insensitive). Can be provided multiple times."
+        ),
+    )
+    ingest.add_argument(
+        "--retry-cannot-identify-image-failures",
+        action="store_true",
+        help="Retry previously FAILED records with 'cannot identify image file' failure reason",
+    )
+    ingest.add_argument(
+        "--retry-stitched-media-failures",
+        action="store_true",
+        help="Retry previously processed records whose media_url is a stitched Cloudinary URL",
+    )
 
     neighbors = subparsers.add_parser(
         "neighbors",
@@ -144,6 +163,10 @@ def main() -> None:
     )
 
     if args.command == "ingest":
+        retry_reason_substrings = list(args.retry_failed_reason_contains or [])
+        if args.retry_cannot_identify_image_failures:
+            retry_reason_substrings.append("cannot identify image file")
+
         try:
             summary = run_embedding_ingest(
                 db_path=args.db_path,
@@ -158,6 +181,8 @@ def main() -> None:
                 request_timeout_s=args.request_timeout_s,
                 page_fetch_retries=args.page_fetch_retries,
                 page_fetch_backoff_s=args.page_fetch_backoff_s,
+                retry_failed_reason_substrings=retry_reason_substrings or None,
+                retry_stitched_media_failures=args.retry_stitched_media_failures,
             )
         except ValueError as exc:
             parser.error(str(exc))
