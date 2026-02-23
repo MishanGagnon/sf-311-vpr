@@ -6,8 +6,8 @@ import argparse
 import logging
 from pathlib import Path
 
-from pipeline import run_embedding_ingest
-from storage_sqlite import SQLiteEmbeddingStore
+from sf311_vpr.pipeline import run_embedding_ingest
+from sf311_vpr.storage_sqlite import SQLiteEmbeddingStore
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -237,7 +237,7 @@ def main() -> None:
             )
     elif args.command == "web":
         try:
-            from web_app import run_web_app
+            from sf311_vpr.web_app import run_web_app
         except ModuleNotFoundError as exc:
             parser.error(f"Missing web dependency: {exc}. Install with `uv add flask`.")
             return

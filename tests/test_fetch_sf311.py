@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-from fetch_sf311 import (
+from sf311_vpr.fetch_sf311 import (
     SF311_API_URL,
     SF311Case,
     fetch_sf311_page,

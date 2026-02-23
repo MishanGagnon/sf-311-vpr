@@ -7,8 +7,8 @@ from pathlib import Path
 
 import numpy as np
 
-from fetch_sf311 import SF311Case
-from storage_sqlite import DESIRED_COLUMNS, FailureRecord, SQLiteEmbeddingStore, SuccessRecord
+from sf311_vpr.fetch_sf311 import SF311Case
+from sf311_vpr.storage_sqlite import DESIRED_COLUMNS, FailureRecord, SQLiteEmbeddingStore, SuccessRecord
 
 
 def _make_case(idx: int) -> SF311Case:

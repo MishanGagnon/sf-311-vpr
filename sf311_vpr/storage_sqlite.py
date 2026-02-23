@@ -11,7 +11,7 @@ from typing import Sequence
 
 import numpy as np
 
-from fetch_sf311 import SF311Case
+from .fetch_sf311 import SF311Case
 
 CASE_EMBEDDINGS_TABLE = "case_embeddings"
 logger = logging.getLogger(__name__)

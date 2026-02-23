@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 from datetime import UTC, datetime
 
-from time_windows import resolve_time_window
+from sf311_vpr.time_windows import resolve_time_window
 
 
 class TimeWindowTests(unittest.TestCase):

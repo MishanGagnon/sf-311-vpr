@@ -15,14 +15,14 @@ import numpy as np
 import requests
 from PIL import Image
 
-from fetch_sf311 import (
+from .fetch_sf311 import (
     SF311Case,
     fetch_sf311_page,
     is_cloudinary_stitched_media_url,
     resolve_case_primary_media_url,
 )
-from storage_sqlite import FailureRecord, SQLiteEmbeddingStore, SuccessRecord, utcnow_iso8601
-from time_windows import resolve_time_window
+from .storage_sqlite import FailureRecord, SQLiteEmbeddingStore, SuccessRecord, utcnow_iso8601
+from .time_windows import resolve_time_window
 
 logger = logging.getLogger(__name__)
 
@@ -314,7 +314,7 @@ def run_embedding_ingest(
     )
     if embed_from_bytes_fn is None:
         # Lazy import keeps non-embedding tests usable even when torch isn't installed.
-        from embeddings import get_embeddings_from_bytes_batched
+        from .embeddings import get_embeddings_from_bytes_batched
 
         embed_from_bytes_fn = get_embeddings_from_bytes_batched
 

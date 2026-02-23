@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 from flask import Flask, render_template, request
 
-from storage_sqlite import NeighborMatch, SQLiteEmbeddingStore
+from .storage_sqlite import NeighborMatch, SQLiteEmbeddingStore
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +31,7 @@ def _infer_mime_type(filename: str) -> str:
 
 def _embed_single_image(image_bytes: bytes) -> np.ndarray:
     # Lazy import keeps CLI commands lightweight unless embedding is requested.
-    from embeddings import get_embeddings_from_bytes_batched
+    from .embeddings import get_embeddings_from_bytes_batched
 
     embeddings = get_embeddings_from_bytes_batched([image_bytes], batch_size=1, log_timings=False)
     return embeddings[0]

@@ -10,8 +10,8 @@ import numpy as np
 import requests
 from PIL import Image
 
-from fetch_sf311 import SF311Case
-from pipeline import run_embedding_ingest
+from sf311_vpr.fetch_sf311 import SF311Case
+from sf311_vpr.pipeline import run_embedding_ingest
 
 
 class _MediaResponse:

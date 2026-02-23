@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SF311 Visual Neighbor Search</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Syne:wght@500;700;800&family=Manrope:wght@400;500;700&display=swap"
+      rel="stylesheet"
+    />
+    <link
+      rel="stylesheet"
+      href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    />
+    <link rel="stylesheet" href="{{ url_for('static', filename='site.css') }}" />
+  </head>
+  <body>
+    <div class="texture"></div>
+    <main class="layout">
+      <header class="hero">
+      </header>
+
+      <section class="panel query-panel">
+        <form method="post" action="/search" enctype="multipart/form-data" class="query-form">
+          <label class="field field-file">
+            <span>Query Image</span>
+            <input type="file" name="query_image" accept="image/*" required />
+          </label>
+
+          <label class="field">
+            <span>Distance Metric</span>
+            <select name="metric">
+              <option value="cosine" {% if metric == 'cosine' %}selected{% endif %}>Cosine</option>
+              <option value="l2" {% if metric == 'l2' %}selected{% endif %}>L2</option>
+              <option value="l1" {% if metric == 'l1' %}selected{% endif %}>L1</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>Results</span>
+            <input type="number" name="limit" min="1" max="30" value="{{ limit }}" />
+          </label>
+
+          <button type="submit">Find Neighbors</button>
+        </form>
+
+        {% if error %}
+        <p class="error">{{ error }}</p>
+        {% endif %}
+
+        {% if query_preview %}
+        <figure class="query-preview">
+          <figcaption>Uploaded Query</figcaption>
+          <img src="{{ query_preview }}" alt="Uploaded query image" />
+        </figure>
+        {% endif %}
+      </section>
+
+      {% if matches is not none %}
+      <section class="panel results-panel">
+        <div class="results-head">
+          <h2>Nearest Matches</h2>
+          <p>{{ matches|length }} result{% if matches|length != 1 %}s{% endif %}</p>
+        </div>
+
+        {% if matches %}
+        <div class="geo-panel">
+          <article class="geo-card">
+            <h3>Map View</h3>
+            <div id="matches-map" class="matches-map" role="img" aria-label="Map of nearest match coordinates"></div>
+          </article>
+          <article class="geo-card">
+            <h3>Coordinate Scatter</h3>
+            <svg
+              id="matches-scatter"
+              class="matches-scatter"
+              viewBox="0 0 560 280"
+              role="img"
+              aria-label="Scatter plot of nearest match coordinates"
+            ></svg>
+            <p class="geo-caption">X = longitude, Y = latitude</p>
+          </article>
+        </div>
+
+        <div class="results-grid">
+          {% for match in matches %}
+          <article
+            class="result-card"
+            style="--card-index: {{ loop.index0 }}"
+            data-lat="{{ match.lat }}"
+            data-lon="{{ match.long }}"
+            data-id="{{ match.service_request_id }}"
+            data-distance="{{ '%.6f'|format(match.distance) }}"
+          >
+            <a class="thumb" href="{{ match.media_url }}" target="_blank" rel="noopener noreferrer">
+              <img
+                src="{{ match.media_url }}"
+                alt="Match for {{ match.service_request_id }}"
+                loading="lazy"
+                onerror="this.closest('.thumb').classList.add('broken'); this.remove();"
+              />
+              <span class="broken-label">Image unavailable</span>
+            </a>
+
+            <div class="meta">
+              <p><span>ID</span><code>{{ match.service_request_id }}</code></p>
+              <p><span>Distance</span><strong>{{ '%.6f'|format(match.distance) }}</strong></p>
+              <p><span>Requested</span>{{ match.requested_datetime }}</p>
+              <p><span>Coords</span>{{ '%.5f'|format(match.lat) }}, {{ '%.5f'|format(match.long) }}</p>
+              <p><span>Service</span>{{ match.service_name or 'Unknown' }}</p>
+              <p><span>Subtype</span>{{ match.service_subtype or 'Unknown' }}</p>
+            </div>
+          </article>
+          {% endfor %}
+        </div>
+        {% else %}
+        <p class="empty">No matches found. Make sure your database contains successful embeddings.</p>
+        {% endif %}
+      </section>
+      {% endif %}
+    </main>
+    {% if matches %}
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script>
+      (() => {
+        const cards = [...document.querySelectorAll(".result-card[data-lat][data-lon]")];
+        const points = cards
+          .map((card, idx) => ({
+            rank: idx + 1,
+            id: card.dataset.id || "",
+            distance: Number.parseFloat(card.dataset.distance || ""),
+            lat: Number.parseFloat(card.dataset.lat || ""),
+            lon: Number.parseFloat(card.dataset.lon || ""),
+          }))
+          .filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lon));
+
+        if (!points.length) {
+          return;
+        }
+
+        const mapEl = document.getElementById("matches-map");
+        if (mapEl && window.L) {
+          const map = L.map(mapEl, { scrollWheelZoom: false, zoomControl: true });
+          L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+            maxZoom: 19,
+            attribution: "&copy; OpenStreetMap contributors",
+          }).addTo(map);
+
+          const latLngs = [];
+          points.forEach((point) => {
+            latLngs.push([point.lat, point.lon]);
+            const marker = L.circleMarker([point.lat, point.lon], {
+              radius: point.rank === 1 ? 8 : 6,
+              color: "#9de8ff",
+              weight: 1.5,
+              fillColor: point.rank === 1 ? "#42e2b8" : "#ffb457",
+              fillOpacity: 0.88,
+            }).addTo(map);
+            marker.bindPopup(
+              `<strong>#${point.rank} ${point.id}</strong><br/>distance: ${point.distance.toFixed(6)}<br/>lat/lon: ${point.lat.toFixed(5)}, ${point.lon.toFixed(5)}`,
+            );
+          });
+
+          if (latLngs.length === 1) {
+            map.setView(latLngs[0], 15);
+          } else {
+            map.fitBounds(latLngs, { padding: [24, 24] });
+          }
+          requestAnimationFrame(() => map.invalidateSize());
+        }
+
+        const svg = document.getElementById("matches-scatter");
+        if (!svg) {
+          return;
+        }
+
+        const width = 560;
+        const height = 280;
+        const pad = 30;
+        const lonValues = points.map((p) => p.lon);
+        const latValues = points.map((p) => p.lat);
+        let minLon = Math.min(...lonValues);
+        let maxLon = Math.max(...lonValues);
+        let minLat = Math.min(...latValues);
+        let maxLat = Math.max(...latValues);
+        if (minLon === maxLon) {
+          minLon -= 0.0005;
+          maxLon += 0.0005;
+        }
+        if (minLat === maxLat) {
+          minLat -= 0.0005;
+          maxLat += 0.0005;
+        }
+
+        const scaleX = (lon) => pad + ((lon - minLon) / (maxLon - minLon)) * (width - pad * 2);
+        const scaleY = (lat) => height - pad - ((lat - minLat) / (maxLat - minLat)) * (height - pad * 2);
+        const NS = "http://www.w3.org/2000/svg";
+
+        const axis = document.createElementNS(NS, "path");
+        axis.setAttribute("d", `M ${pad} ${height - pad} H ${width - pad} M ${pad} ${height - pad} V ${pad}`);
+        axis.setAttribute("stroke", "rgba(195,211,223,0.65)");
+        axis.setAttribute("stroke-width", "1.2");
+        axis.setAttribute("fill", "none");
+        svg.appendChild(axis);
+
+        const labels = [
+          { text: `lon ${minLon.toFixed(5)}`, x: pad, y: height - 8, anchor: "start" },
+          { text: `lon ${maxLon.toFixed(5)}`, x: width - pad, y: height - 8, anchor: "end" },
+          { text: `lat ${minLat.toFixed(5)}`, x: 8, y: height - pad, anchor: "start" },
+          { text: `lat ${maxLat.toFixed(5)}`, x: 8, y: pad + 4, anchor: "start" },
+        ];
+        labels.forEach((label) => {
+          const node = document.createElementNS(NS, "text");
+          node.textContent = label.text;
+          node.setAttribute("x", String(label.x));
+          node.setAttribute("y", String(label.y));
+          node.setAttribute("text-anchor", label.anchor);
+          node.setAttribute("font-size", "11");
+          node.setAttribute("fill", "#c3d3df");
+          svg.appendChild(node);
+        });
+
+        points.forEach((point) => {
+          const circle = document.createElementNS(NS, "circle");
+          circle.setAttribute("cx", String(scaleX(point.lon)));
+          circle.setAttribute("cy", String(scaleY(point.lat)));
+          circle.setAttribute("r", point.rank === 1 ? "6.5" : "5");
+          circle.setAttribute("fill", point.rank === 1 ? "#42e2b8" : "#ffb457");
+          circle.setAttribute("stroke", "rgba(242,247,255,0.85)");
+          circle.setAttribute("stroke-width", "1.1");
+
+          const title = document.createElementNS(NS, "title");
+          title.textContent = `#${point.rank} ${point.id} | d=${point.distance.toFixed(6)} | ${point.lat.toFixed(5)}, ${point.lon.toFixed(5)}`;
+          circle.appendChild(title);
+          svg.appendChild(circle);
+        });
+      })();
+    </script>
+    {% endif %}
+  </body>
+</html>
